@@ -382,6 +382,18 @@ async fn run(m: &'static Model, a: Args) -> std::io::Result<bool> {
             avg(s.command_spotter_us_total, s.command_spotter_calls),
         )
     );
+    out!(
+        "percentiles us: vqe p50={} p95={} p99={}; spotter p50={} p95={} p99={}; command p50={} p95={} p99={}",
+        s.vqe_us_p50,
+        s.vqe_us_p95,
+        s.vqe_us_p99,
+        s.spotter_us_p50,
+        s.spotter_us_p95,
+        s.spotter_us_p99,
+        s.command_us_p50,
+        s.command_us_p95,
+        s.command_us_p99
+    );
     // Rates from the first second that had chunks (the capture start is not counted).
     if let Some((t0, s0, audio0, music0)) = first {
         let dt = t0.elapsed().as_secs_f64();

@@ -53,6 +53,8 @@ const CHUNK_WAIT: Duration = Duration::from_millis(500);
 // The VQE and the spotters run on the processing thread; the C++ daemon ran them on a default
 // glibc thread (8 MiB stack), Rust's default is 2 MiB.
 const PROCESSING_STACK: usize = 8 << 20;
+/// Cap on retained per-call timing samples per metric (percentile reporting).
+const SAMPLE_CAP: usize = 4096;
 
 pub enum FrontendEvent {
     /// level_db: wake word level in dBFS on VQE_OMNI (after echo cancellation, before AGC),
@@ -126,6 +128,18 @@ pub struct FrontendStats {
     pub spotter_calls: u64,
     /// Number of timed `Engine::feed_command` calls.
     pub command_spotter_calls: u64,
+    /// Nearest-rank percentiles (microseconds) of timed `Engine::process` calls; 0 if none.
+    pub vqe_us_p50: u64,
+    pub vqe_us_p95: u64,
+    pub vqe_us_p99: u64,
+    /// Nearest-rank percentiles (microseconds) of timed `Engine::feed_wake` calls; 0 if none.
+    pub spotter_us_p50: u64,
+    pub spotter_us_p95: u64,
+    pub spotter_us_p99: u64,
+    /// Nearest-rank percentiles (microseconds) of timed `Engine::feed_command` calls; 0 if none.
+    pub command_us_p50: u64,
+    pub command_us_p95: u64,
+    pub command_us_p99: u64,
 }
 
 /// Controls of the front-end. Clones share it; the threads stop when the last one is dropped.
@@ -257,6 +271,36 @@ impl FrontendHandle {
             vqe_calls: s.vqe_calls.load(Relaxed),
             spotter_calls: s.spotter_calls.load(Relaxed),
             command_spotter_calls: s.command_spotter_calls.load(Relaxed),
+            vqe_us_p50: Self::percentile(&s.vqe_us_samples, 50),
+            vqe_us_p95: Self::percentile(&s.vqe_us_samples, 95),
+            vqe_us_p99: Self::percentile(&s.vqe_us_samples, 99),
+            spotter_us_p50: Self::percentile(&s.spotter_us_samples, 50),
+            spotter_us_p95: Self::percentile(&s.spotter_us_samples, 95),
+            spotter_us_p99: Self::percentile(&s.spotter_us_samples, 99),
+            command_us_p50: Self::percentile(&s.command_us_samples, 50),
+            command_us_p95: Self::percentile(&s.command_us_samples, 95),
+            command_us_p99: Self::percentile(&s.command_us_samples, 99),
+        }
+    }
+
+    // Nearest-rank percentile of recorded samples; 0 when empty.
+    fn percentile(samples: &Mutex<Vec<u32>>, pct: u64) -> u64 {
+        let mut v = lock(samples).clone();
+        if v.is_empty() {
+            return 0;
+        }
+        v.sort_unstable();
+        let rank = ((pct * v.len() as u64).div_ceil(100) as usize).clamp(1, v.len());
+        u64::from(v[rank - 1])
+    }
+    // Record one per-call timing sample (microseconds), keeping at most
+    // [`SAMPLE_CAP`] most recent values so `percentile` stays bounded.
+    fn record_sample(samples: &Mutex<Vec<u32>>, us: u64) {
+        let mut v = lock(samples);
+        v.push(u32::try_from(us).unwrap_or(u32::MAX));
+        if v.len() > SAMPLE_CAP {
+            let half = v.len() / 2;
+            v.drain(..half);
         }
     }
 
@@ -314,6 +358,10 @@ struct Shared {
     vqe_calls: AtomicU64,
     spotter_calls: AtomicU64,
     command_spotter_calls: AtomicU64,
+    /// Per-call timing samples (microseconds) for percentile reporting; capped, probe-only use.
+    vqe_us_samples: Mutex<Vec<u32>>,
+    spotter_us_samples: Mutex<Vec<u32>>,
+    command_us_samples: Mutex<Vec<u32>>,
 }
 
 impl Shared {
@@ -337,6 +385,9 @@ impl Shared {
             vqe_calls: AtomicU64::new(0),
             spotter_calls: AtomicU64::new(0),
             command_spotter_calls: AtomicU64::new(0),
+            vqe_us_samples: Mutex::new(Vec::new()),
+            spotter_us_samples: Mutex::new(Vec::new()),
+            command_us_samples: Mutex::new(Vec::new()),
             tap_on: AtomicBool::new(false),
             tap: Mutex::new(None),
             captured_frames: AtomicU64::new(0),
@@ -1059,11 +1110,10 @@ fn processing(
         }
         let vqe_started = Instant::now();
         let ok = eng.process(&mics, &spk);
-        shared.vqe_us_total.fetch_add(
-            u64::try_from(vqe_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Relaxed,
-        );
+        let vqe_us = u64::try_from(vqe_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        shared.vqe_us_total.fetch_add(vqe_us, Relaxed);
         shared.vqe_calls.fetch_add(1, Relaxed);
+        FrontendHandle::record_sample(&shared.vqe_us_samples, vqe_us);
         if !ok {
             ring.clear();
             continue;
@@ -1111,11 +1161,10 @@ fn processing(
 
         let spotter_started = Instant::now();
         let hits = eng.feed_wake();
-        shared.spotter_us_total.fetch_add(
-            u64::try_from(spotter_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Relaxed,
-        );
+        let spotter_us = u64::try_from(spotter_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        shared.spotter_us_total.fetch_add(spotter_us, Relaxed);
         shared.spotter_calls.fetch_add(1, Relaxed);
+        FrontendHandle::record_sample(&shared.spotter_us_samples, spotter_us);
         if !hits.is_empty() {
             let level_db = wake_level_db(&level_hist.values);
             let speech_end = level_hist.speech_end_ms();
@@ -1147,11 +1196,13 @@ fn processing(
         if shared.commands.load(Relaxed) {
             let command_started = Instant::now();
             let words = eng.feed_command();
-            shared.command_spotter_us_total.fetch_add(
-                u64::try_from(command_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-                Relaxed,
-            );
+            let command_us =
+                u64::try_from(command_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            shared
+                .command_spotter_us_total
+                .fetch_add(command_us, Relaxed);
             shared.command_spotter_calls.fetch_add(1, Relaxed);
+            FrontendHandle::record_sample(&shared.command_us_samples, command_us);
             for word in words {
                 let _ = tx.send(FrontendEvent::Command { epoch, word });
             }
