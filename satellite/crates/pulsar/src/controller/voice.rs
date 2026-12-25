@@ -974,9 +974,8 @@ impl Controller {
         self.thinking.disarm(&mut self.timers);
         self.update_duck();
         self.tts_played = true;
-        if self.first_play_ms.is_none() {
-            self.first_play_ms = Some(now_ms());
-        }
+        // first_play_ms is recorded on PlayerEvent::Started (on_player),
+        // not here: this call only queues the speech.
         self.phase = Phase::Speaking;
         self.update_ui();
         let url = self.tts_url.clone();

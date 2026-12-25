@@ -935,6 +935,12 @@ impl Controller {
                 if self.phase == Phase::Speaking
                     && matches!(self.pending.get(&id), Some(Pending::Tts { dialog }) if *dialog == self.dialog)
                 {
+                    // Real playback start (not the play_tts() call): record
+                    // first_play_ms here so speech_end->first_play measures
+                    // question-end to audible response.
+                    if self.first_play_ms.is_none() {
+                        self.first_play_ms = Some(now_ms());
+                    }
                     self.speech_display.start();
                     self.update_speech_number();
                 }
